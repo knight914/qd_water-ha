@@ -91,27 +91,66 @@ Token。水表卡号留空，集成会自动取你名下的第一张卡。Token 
 
 ## 第 4 步：Token 自动更新（推荐）
 
-Token 12 小时就过期，不想每半天手动贴一次，就用 Reqable 脚本自动推：
+Token 12 小时就过期，不想每半天手动贴一次，就用 Reqable 脚本自动推。
+原理：你在微信里打开一次小程序，Reqable 看到请求头里的新 Token，
+就把它推给 HA 的 webhook，HA 校验通过后自己换 Token、自己刷新账单。
+脚本在 `tools/reqable-qd-water-token-push.py`，下面是具体用法。
 
-1. 打开 `tools/reqable-qd-water-token-push.py`，按文件头的说明改好
-   `HA_WEBHOOK_URL` 这一行：把 `<你的 HA 局域网地址>` 换成 HA 的局域网地址
-   （局域网 IP 或 Tailscale 地址），把 `<你的水表卡号>` 换成你的水表卡号；
-   webhook 地址也可以直接抄 Token 过期时间传感器的
-   `token_auto_update_url` 属性；
-2. 在 Reqable 里新建脚本，粘贴进去，点脚本图标启用（变绿就是启用了），
-   再点抓包开关开始抓包；
-3. 以后在微信里打开一次小程序，脚本看到新 Token 就自动推给 HA，
-   HA 校验通过后自己换 Token、自己刷新账单。
+### 4.1 先改脚本里的地址
+
+打开 `tools/reqable-qd-water-token-push.py`，按文件头的说明改好
+`HA_WEBHOOK_URL` 这一行：把 `<你的 HA 局域网地址>` 换成 HA 的局域网地址
+（局域网 IP 或 Tailscale 地址），把 `<你的水表卡号>` 换成你的水表卡号；
+webhook 地址也可以直接抄 Token 过期时间传感器的
+`token_auto_update_url` 属性。
+
+### 4.2 把脚本装进 Reqable
+
+1. 打开 Reqable，点顶部快捷栏里的脚本图标（字母 S），打开脚本列表；
+2. 新建一个 Python 脚本，把改好地址的 `tools/reqable-qd-water-token-push.py`
+   的全部内容粘贴进去，保存；
+3. 给脚本设匹配规则（URL Pattern），只让它跑在查账单的请求上：
+   `https://swjt.qdwater.com.cn/qsgj/open-api/meter-card/*`；
+4. 脚本图标变绿就是启用了；再点工具栏的抓包开关（或按 Ctrl+G）开始抓包，
+   抓包必须开着脚本才跑。
+
+### 4.3 打开小程序，验证它在工作
+
+1. 在微信里打开一次「青水管+」小程序。电脑微信可以直接用；
+   手机也行，但手机的流量要走电脑 Reqable 的代理（手机 WiFi 代理指到
+   电脑的 Reqable 端口），这样手机上打开小程序一样能触发推送，
+   不用在电脑上另做任何操作；
+2. 看 Reqable 的脚本控制台输出：
+   - `[青水管] 脚本触发` + `token 没变，跳过（之前已经推过 HA 了）`——
+     脚本在跑，这枚 Token 已经推过 HA 了；
+   - `[青水管] token 已推给 HA： 200`——新 Token 推成功了；
+   - 请求列表里那条请求后面的圆点是绿色 = 脚本正常跑完，黄色 = 脚本报错了；
+3. 再去 HA 看 Token 过期时间传感器：过期时间应该变成新的
+   （往后推了约 12 小时），HA 日志里会有一条
+   `webhook 收到新 token，已更新并重载青岛水务集成`。
 
 脚本收到 Token 后会先调 `check-token`，并核对 Token 名下的卡号
 是否包含你配置的那张卡，假 Token 直接拒绝。Webhook 只在局域网内可达。
 
-Reqable 脚本有两个容易踩的坑，脚本里都已经处理了，照抄就能用：
+### 4.4 排错
 
-- Reqable 每个匹配到的请求都会调 `onRequest` 和 `onResponse`，
-  脚本必须定义 `onResponse`（原样放行即可），否则脚本报错退出、响应被卡住；
+- 控制台什么输出都没有：先看脚本图标是不是绿的（没启用），再看抓包开关开了没有，
+  再看匹配规则是不是 4.2 里那条 URL；
+- 只看到 `[青水管] 这个请求没有 token，跳过`：这条请求本来就没带 Token，正常，
+  打开小程序多等几秒，等查账单的请求发出来；
+- 推失败（控制台打印了原因）：先看 HA 地址填对没有、HA 能不能从这台电脑访问；
+  推失败不影响小程序正常使用，下次打开小程序还会再推；
+- Token 推过去了但 HA 没更新：去 HA 日志搜 `qd_water`，看是不是卡号没对上
+  （webhook 会核对 Token 名下的卡号，卡号不对直接拒绝）。
+
+### 4.5 脚本的工作方式（想了解再看）
+
+- 推 Token 在 `onRequest` 里同步直接推完再返回（约 0.5 秒，小程序等得起）；
+  `onResponse` 原样放行——Reqable 每个请求都会调 `onResponse`，必须定义，
+  否则脚本报错退出、响应被卡住。
 - 每个请求都在一个全新的子进程里跑，后台线程活不到进程结束，
-  所以推 Token 必须在 `onRequest` 里同步做完，不能开线程。
+  所以不能开线程推，必须同步推。
+- 60 秒内只推一次，同一个 Token 只推一次（`context.env` 里记着上次推过的 Token）。
 
 ## Token 过期与重新认证
 
