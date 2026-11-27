@@ -1,0 +1,8 @@
+{
+  "name": "青岛水务水费",
+  "description": "青岛水务集团水费查询集成 — 周期性拉取水费账单，暴露传感器实体，支持历史月度趋势曲线。需先抓包拿到微信公众号查费接口 URL。",
+  "render_readme": true,
+  "homeassistant": "2024.8.0",
+  "country": ["CN"],
+  "keywords": ["water", "bill", "青岛", "水务", "水费"]
+}
