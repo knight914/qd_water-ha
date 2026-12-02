@@ -6,6 +6,13 @@ v1.1 新增：
   webhook 只在局域网内可达，且收到 token 后会先调 check-token 并核对
   名下水表卡号，假 token 直接拒绝。
 - token 过期后保留上次账单（见 coordinator），不再让传感器变不可用。
+
+v1.1.2 修复：
+- webhook 改在集成级（async_setup）注册：以前只在 async_setup_entry 里、
+  首次刷新成功后才注册，token 一过期条目就建不起来，webhook 跟着没了，
+  Reqable 再推也收不到（HA 对未注册的 webhook 也回 200，外面根本看不出
+  区别），卡片一直停在“重新配置”。现在 webhook 终身有效，条目建失败
+  也不注销；收到新 token 就更新条目并重载，条目自己恢复。
 """
 from __future__ import annotations
 
@@ -17,6 +24,7 @@ from homeassistant.components import webhook as webhook_comp
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.typing import ConfigType
 
 from .api import QdWaterClient, async_build_client, token_expires_at
 from .const import (
@@ -86,6 +94,31 @@ async def _handle_token_webhook(
     return web.json_response({"ok": True, "changed": True})
 
 
+def _register_token_webhook(hass: HomeAssistant, webhook_id: str) -> None:
+    """注册 token webhook；已注册过就跳过（重复注册会抛 ValueError）。"""
+    try:
+        webhook_comp.async_register(
+            hass, DOMAIN, "青岛水务 token 自动更新", webhook_id,
+            lambda h, wid, req: _handle_token_webhook(h, wid, req),
+        )
+    except ValueError:
+        pass
+
+
+async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
+    """集成级初始化：给已有条目注册 token webhook。
+
+    放在这里注册，条目建不起来（token 过期）时 webhook 也还在，
+    Reqable 推来的新 token 才能救活条目。条目删掉后 webhook 会多留
+    一会儿，但 handler 查不到对应条目会直接回 404，不做任何事。
+    """
+    for entry in hass.config_entries.async_entries(DOMAIN):
+        webhook_id = (entry.data or {}).get(CONF_WEBHOOK_ID)
+        if webhook_id:
+            _register_token_webhook(hass, webhook_id)
+    return True
+
+
 async def async_setup_entry(hass: HomeAssistant, entry: QdWaterConfigEntry) -> bool:
     """设置 config entry。"""
 
@@ -97,6 +130,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: QdWaterConfigEntry) -> b
         CONF_CARD_ID: _cfg(CONF_CARD_ID, ""),
         CONF_SCAN_INTERVAL: _cfg(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
     }
+
+    # 先注册 webhook（已有就跳过），再做首次刷新：刷新失败抛错时
+    # HA 会跑掉 on_unload 回调，但 webhook 是集成级注册的，不受影响。
+    # webhook_id 由水表卡号生成，老条目没有就现补一个。
+    webhook_id = entry.data.get(CONF_WEBHOOK_ID) or (
+        WEBHOOK_ID_PREFIX + str(config.get(CONF_CARD_ID) or "")
+    )
+    if webhook_id != WEBHOOK_ID_PREFIX:
+        if entry.data.get(CONF_WEBHOOK_ID) != webhook_id:
+            hass.config_entries.async_update_entry(
+                entry, data={**entry.data, CONF_WEBHOOK_ID: webhook_id}
+            )
+        _register_token_webhook(hass, webhook_id)
 
     session = async_get_clientsession(hass)
     client = await async_build_client(session, config)
@@ -111,27 +157,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: QdWaterConfigEntry) -> b
 
     await coordinator.async_config_entry_first_refresh()
 
-    # 注册 webhook：Reqable 自动推 token 用。webhook_id 由水表卡号生成，
-    # 老条目没有就现补一个（下次重载生效）。
-    webhook_id = entry.data.get(CONF_WEBHOOK_ID) or (
-        WEBHOOK_ID_PREFIX + str(coordinator.current_data.get("cardId") or "")
-    )
-    if entry.data.get(CONF_WEBHOOK_ID) != webhook_id:
-        hass.config_entries.async_update_entry(
-            entry, data={**entry.data, CONF_WEBHOOK_ID: webhook_id}
-        )
-    webhook_comp.async_register(
-        hass, DOMAIN, "青岛水务 token 自动更新", webhook_id,
-        lambda h, wid, req: _handle_token_webhook(h, wid, req),
-    )
-    _LOGGER.info("青岛水务 token 自动更新 webhook 已注册：/api/webhook/%s", webhook_id)
+    # 新条目且配置里没卡号：刷新成功后用返回的数据补 webhook_id。
+    if not entry.data.get(CONF_WEBHOOK_ID):
+        card_id = str(coordinator.current_data.get("cardId") or "")
+        if card_id:
+            webhook_id = WEBHOOK_ID_PREFIX + card_id
+            hass.config_entries.async_update_entry(
+                entry, data={**entry.data, CONF_WEBHOOK_ID: webhook_id}
+            )
+            _register_token_webhook(hass, webhook_id)
+            _LOGGER.info("青岛水务 token 自动更新 webhook 已注册：/api/webhook/%s", webhook_id)
 
     entry.runtime_data = coordinator
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_on_unload(entry.add_update_listener(async_reload_listener))
-    entry.async_on_unload(
-        lambda: webhook_comp.async_unregister(hass, webhook_id)
-    )
     return True
 
 
